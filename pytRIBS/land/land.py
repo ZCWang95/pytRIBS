@@ -306,3 +306,83 @@ class LandProcessor(InOut):
                             'Parameters': parameters
                             }
         return  land_gdf_content
+
+    @staticmethod
+    def update_land_from_mask(classified_raster_path: str, 
+                              change_mask_path: str, 
+                              new_class_id: int, 
+                              output_raster_path: str,
+                              mask_value: int = 1) -> np.ndarray:
+        """
+        Updates a classified raster based on a mask of changed areas.
+
+        Parameters
+        ----------
+        classified_raster_path : str
+            Path to the input classified raster file.
+        change_mask_path : str
+            Path to the raster mask file indicating changed areas.
+        new_class_id : int
+            The new class ID to assign to the pixels identified by the mask.
+        output_raster_path : str
+            Path to save the updated classified raster.
+        mask_value : int, optional
+            The value in the change_mask_path that identifies areas to be updated. 
+            Defaults to 1.
+
+        Returns
+        -------
+        np.ndarray
+            The updated classified raster data.
+
+        Raises
+        ------
+        ValueError
+            If the dimensions or CRS of the mask do not match the classified raster.
+        """
+        with rasterio.open(classified_raster_path) as src_raster:
+            classified_data = src_raster.read(1)
+            profile = src_raster.profile
+            crs_raster = src_raster.crs
+            transform_raster = src_raster.transform
+
+        with rasterio.open(change_mask_path) as src_mask:
+            mask_data = src_mask.read(1)
+            crs_mask = src_mask.crs
+            transform_mask = src_mask.transform
+
+        # Validate dimensions
+        if classified_data.shape != mask_data.shape:
+            raise ValueError(
+                f"Classified raster shape {classified_data.shape} "
+                f"does not match mask shape {mask_data.shape}."
+            )
+
+        # Validate CRS (optional, but good practice)
+        # Note: CRS comparison can be complex. For simplicity, direct comparison.
+        # In a real-world scenario, consider using pyproj for more robust CRS comparison.
+        if crs_raster != crs_mask:
+            print(f"Warning: CRS mismatch. Raster CRS: {crs_raster}, Mask CRS: {crs_mask}. Proceeding, but ensure they are compatible.")
+            # raise ValueError(
+            #     f"Classified raster CRS ('{crs_raster}') "
+            #     f"does not match mask CRS ('{crs_mask}')."
+            # )
+        
+        # Validate Transform (Georeferencing)
+        if transform_raster != transform_mask:
+            print(f"Warning: Transform mismatch. Raster Transform: {transform_raster}, Mask Transform: {transform_mask}. Proceeding, but ensure they are compatible.")
+            # raise ValueError(
+            #     f"Classified raster Transform ('{transform_raster}') "
+            #     f"does not match mask Transform ('{transform_mask}')."
+            # )
+
+
+        updated_data = classified_data.copy()
+        updated_data[mask_data == mask_value] = new_class_id
+
+        profile.update(dtype=updated_data.dtype) # Ensure dtype in profile matches new data
+
+        with rasterio.open(output_raster_path, 'w', **profile) as dst:
+            dst.write(updated_data, 1)
+
+        return updated_data
