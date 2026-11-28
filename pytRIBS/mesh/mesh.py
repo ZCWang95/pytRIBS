@@ -30,7 +30,6 @@ from shapely.ops import unary_union
 from pytRIBS.shared.inout import InOut
 
 from pytRIBS.shared.shared_mixin import Meta, Shared
-from pytRIBS.mesh.run_docker import MeshBuilderDocker
 
 
 # Geometry helpers for PSLG-constrained mesh generation
@@ -1618,6 +1617,9 @@ class GenerateMesh:
         with tRIBS. It switches to the specified working directory, initializes a Docker container, runs the
         mesh partitioning workflow, and then restores the original working directory after cleaning up.
         """
+        # Imported here so the mesh module does not require the docker package
+        from pytRIBS.mesh.run_docker import MeshBuilderDocker
+
         current = os.getcwd()
         os.chdir(volume)
 
