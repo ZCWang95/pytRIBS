@@ -3,6 +3,7 @@ import shutil
 import collections
 
 import pandas as pd
+import shapely
 import triangle as tr
 from rasterio.windows import from_bounds
 from scipy import ndimage
@@ -1643,9 +1644,12 @@ class MeshFromPSLG:
     builds an explicit PSLG — a buffered watershed boundary ring, the stream
     network as breaklines, and an outlet reach connecting them — and triangulates
     it directly with Shewchuk's Triangle (the :mod:`triangle` package). Quality and
-    area constraints add interior Steiner points as needed, but the ``YY`` switch
-    forbids Steiner points on any PSLG segment so every boundary and stream node is
-    a preserved constraint vertex.
+    area constraints add interior Steiner points as needed. The outer boundary is
+    never split. By default (``conforming_streams=True``) stream segments may be
+    split so that the TIN is conforming Delaunay along the streams, which the tRIBS
+    Voronoi construction assumes; the added stream nodes get elevations interpolated
+    along their segment. With ``conforming_streams=False`` no segment is split, and
+    every boundary and stream node is an input PSLG vertex.
 
     After triangulation it samples elevations from the DEM, enforces monotonic
     descent along the stream network (so tRIBS ``FlowDirs`` does not mark stream
@@ -1683,8 +1687,8 @@ class MeshFromPSLG:
         Interior points within this distance (m) of a stream are removed. Default 15.0.
     mesh_quality_opts : str, optional
         Triangle quality switches inserted between the hardcoded ``p`` prefix and
-        ``DjYY`` suffix (e.g. ``'q10a15050'``). Do NOT include ``YY`` here — it is
-        hardcoded. Default ``'q10'``. See
+        ``DjY``/``DjYY`` suffix (e.g. ``'q10a15050'``). Do NOT include ``Y`` or ``YY``
+        here — it is set by ``conforming_streams``. Default ``'q10'``. See
         https://www.cs.cmu.edu/~quake/triangle.switch.html.
     separate_parallel_streams : bool, optional
         After triangulating, find TIN edges that directly bridge distinct stream
@@ -1692,6 +1696,13 @@ class MeshFromPSLG:
         break them, and re-triangulate (repeated up to ``MAX_SEPARATOR_PASSES``). This
         stops tRIBS (``WeightedShortestPath``) from merging parallel branches
         prematurely. Default True.
+    conforming_streams : bool, optional
+        Let Triangle split stream segments (``Y`` switch) so that stream edges are
+        Delaunay. Otherwise (``YY`` switch) segments are never split, and stream edges
+        can be non-Delaunay; ``tNode::ComputeVoronoiArea`` in tRIBS may then collapse a
+        stream node's Voronoi cell to zero area, giving NaN states at that node.
+        Splitting adds stream nodes, and where branches meet or run side by side some
+        of the added cells can be small. Default True.
 
     Attributes
     ----------
@@ -1731,7 +1742,8 @@ class MeshFromPSLG:
                  outlet=None, boundary_buffer_dist=30.0, boundary_spacing=50.0,
                  stream_point_spacing=25.0, stream_clearance_radius=2.0,
                  mesh_quality_opts='q10',
-                 separate_parallel_streams=True):
+                 separate_parallel_streams=True,
+                 conforming_streams=True):
 
         self.interior_points = self._coerce_interior_points(interior_points)
         self.watershed_geom = self._coerce_geometry(watershed)
@@ -1745,6 +1757,7 @@ class MeshFromPSLG:
         self.stream_clearance_radius = stream_clearance_radius
         self.mesh_quality_opts = mesh_quality_opts
         self.separate_parallel_streams = separate_parallel_streams
+        self.conforming_streams = conforming_streams
 
         # Outputs populated by generate()
         self.vertices = None
@@ -1907,6 +1920,13 @@ class MeshFromPSLG:
         node_codes = self._assign_node_codes(
             mesh_vertices_xy, all_xy, final_input_df, n_bnd, stream_segs, outlet_reach_seg
         )
+
+        # Step 8b: elevations of stream nodes added by splitting stream segments
+        if self.conforming_streams:
+            vertices_3d[:, 2] = self._interpolate_stream_steiner_elevations(
+                mesh_vertices_xy, vertices_3d[:, 2], node_codes, all_xy,
+                stream_segs + [outlet_reach_seg]
+            )
 
         self.vertices = vertices_3d
         self.triangles = np.array(triangles)
@@ -2175,7 +2195,7 @@ class MeshFromPSLG:
         if n_s < 2 or not stream_segments_local:
             return np.empty((0, 2), float)
 
-        # Map each stream node to its mesh vertex (positions preserved by the YY switch)
+        # Map each stream node to its mesh vertex (input vertices keep their positions)
         _, stream_mesh_idx = cKDTree(mesh_vertices_xy).query(S)
         mesh_to_stream = {int(m): i for i, m in enumerate(stream_mesh_idx)}
 
@@ -2257,15 +2277,17 @@ class MeshFromPSLG:
         return elev
 
     def _triangulate(self, all_xy, segments):
-        """Step 6: triangulate the PSLG with Triangle (no Steiner points on segments)."""
+        """Step 6: triangulate the PSLG with Triangle.
+
+        Interior Steiner points are added as needed by the quality options. ``Y`` keeps
+        the outer boundary unsplit but lets stream segments be split, so the result is
+        conforming Delaunay; ``YY`` forbids Steiner points on every PSLG segment.
+        """
         print("\nStep 6: Triangulating...")
         Vn, origin_xy, scale_xy = _normalize_coords(all_xy)
-        # YY: no Steiner points on any PSLG segment (boundary ring or stream segments).
-        # Interior Steiner points are still added as needed by the quality options.
-        # This ensures every stream-coded node is an original PSLG node with a
-        # monotonically-enforced elevation, not a DEM-raw Steiner interpolation.
+        no_split = 'Y' if self.conforming_streams else 'YY'
         mesh = tr.triangulate({'vertices': Vn, 'segments': segments},
-                              f"p{self.mesh_quality_opts}DjYY")
+                              f"p{self.mesh_quality_opts}Dj{no_split}")
         mesh_vertices_xy = _denormalize_coords(np.asarray(mesh['vertices']), origin_xy, scale_xy)
         return mesh_vertices_xy, mesh['triangles']
 
@@ -2375,6 +2397,37 @@ class MeshFromPSLG:
               f"2(Outlet):{(final_node_codes==2).sum()}  "
               f"3(Stream):{(final_node_codes==3).sum()}")
         return final_node_codes
+
+    def _interpolate_stream_steiner_elevations(self, mesh_vertices_xy, mesh_vertices_z,
+                                               node_codes, all_xy, stream_segs):
+        """Step 8b: interpolate elevations of Steiner nodes that lie on stream segments.
+
+        These nodes are not part of the PSLG, so :meth:`_enforce_monotonic_descent` does
+        not see them and they carry raw DEM samples. Each one is given the elevation
+        interpolated linearly between the (already conditioned) endpoints of the segment
+        it lies on, so it stays strictly between them wherever the segment descends.
+        """
+        z = np.array(mesh_vertices_z, dtype=float)
+        _, mesh_idx_for_orig = cKDTree(mesh_vertices_xy).query(all_xy)
+        is_steiner = np.ones(len(z), dtype=bool)
+        is_steiner[mesh_idx_for_orig] = False
+        nodes = np.where(is_steiner & (np.asarray(node_codes) == 3))[0]
+        if not len(nodes):
+            return z
+
+        ends = mesh_idx_for_orig[np.asarray(stream_segs)]
+        a_xy, b_xy = mesh_vertices_xy[ends[:, 0]], mesh_vertices_xy[ends[:, 1]]
+        tree = shapely.STRtree(shapely.linestrings(np.stack([a_xy, b_xy], axis=1)))
+        hit, seg = tree.query_nearest(shapely.points(mesh_vertices_xy[nodes]), all_matches=False)
+        nodes = nodes[hit]
+
+        ab = b_xy[seg] - a_xy[seg]
+        t = ((mesh_vertices_xy[nodes] - a_xy[seg]) * ab).sum(axis=1) / (ab ** 2).sum(axis=1)
+        t = np.clip(t, 0.0, 1.0)
+        z_a, z_b = z[ends[seg, 0]], z[ends[seg, 1]]
+        z[nodes] = z_a + t * (z_b - z_a)
+        print(f"  Interpolated elevations of {len(nodes)} stream node(s) added on stream segments.")
+        return z
 
     # Output
     def write(self, output_prefix, output_path):
