@@ -1300,25 +1300,30 @@ class GenerateMesh:
     def remove_close_points(points, threshold):
         """
         Removes points that are closer than a specified threshold.
+
+        Points are visited in order: each point not already removed is kept and removes
+        every other point at a distance strictly between 0 and ``threshold``. Exact
+        duplicates (distance 0) and points exactly ``threshold`` apart are kept.
+        Neighbors come from a KD-tree, so memory scales with the number of points.
         """
         # Convert list of points to a numpy array
         points = np.array(points)
 
-        # Compute pairwise distances
-        dist_matrix = distance.cdist(points, points)
+        # The search radius is padded so rounding in the tree cannot drop a pair; the
+        # strict test below uses the same cdist distances as a full N x N matrix would.
+        tree = cKDTree(points)
+        radius = threshold * (1 + 1e-9)
 
-        # Create a boolean mask for distances below the threshold (excluding diagonal)
-        mask = (dist_matrix < threshold) & (dist_matrix > 0)
-
-        # Get indices of points to remove
-        to_remove = set()
+        removed = np.zeros(len(points), dtype=bool)
         for i in range(len(points)):
-            if i not in to_remove:
-                close_points = np.where(mask[i])[0]
-                to_remove.update(close_points)
+            if removed[i]:
+                continue
+            neighbors = np.asarray(tree.query_ball_point(points[i], r=radius))
+            d = distance.cdist(points[i:i + 1], points[neighbors])[0]
+            removed[neighbors[(d > 0) & (d < threshold)]] = True
 
         # Remove points
-        result = [tuple(points[i]) for i in range(len(points)) if i not in to_remove]
+        result = [tuple(points[i]) for i in range(len(points)) if not removed[i]]
 
         return result
 
